@@ -50,7 +50,9 @@ Original WhatsApp sample ki example file mein key thi. Agar woh active hai, Mess
 
 ## Data aur hosting
 
-Accounts, password hashes, verified numbers aur sessions SQLite mein persist hote hain. Default path `data/auth.sqlite` hai. Public hosting ke liye **Node 24+ server with a persistent disk**, HTTPS, aur disk par `DATABASE_PATH` set karo. Is local SQLite version ko ephemeral serverless filesystem par deploy karne se account data persist nahi hoga.
+Accounts, password hashes, verified numbers, sessions, OTP flows aur rate limits PostgreSQL ya SQLite mein persist hote hain. `DATABASE_URL` set ho to app PostgreSQL use karti hai; warna local development aur tests ke liye SQLite ka `DATABASE_PATH` (default `data/auth.sqlite`) use hota hai. PostgreSQL tables/indexes app startup par create ho jaate hain; existing SQLite data automatically migrate nahi hota.
+
+Public deployment ke liye managed PostgreSQL database banao aur hosting ke secret/environment settings mein uska private `DATABASE_URL` set karo. `NODE_ENV=production` par `DATABASE_URL` khaali ya missing hua to server SQLite fallback se start nahi hoga; startup error dega. Database provider TLS maangta ho to `PGSSL=true` set karo. `PG_POOL_MAX` optional hai (default `10`). Database URL ko Git mein commit mat karo. PostgreSQL ke saath app ko ephemeral/serverless runtime par bhi chalaya ja sakta hai, kyunki user data persistent database mein rahega. Local SQLite deployments ke liye persistent disk zaroori hai.
 
 Public domain ke liye `APP_ORIGIN` ko exact HTTPS origin par set karo aur Google mein usi origin ke saath `/api/auth/callback/google` register karo. `HOST` local use ke liye loopback hai. Container/platform ki zarurat ho to ise `0.0.0.0` set karo. Login aur OTP request limits direct socket IP use karte hain. Reverse proxy ke peeche clients proxy ka IP limit share karenge.
 

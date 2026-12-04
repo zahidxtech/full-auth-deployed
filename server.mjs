@@ -27,18 +27,18 @@ const assets = new Map([
   typeof source === 'string' ? readFileSync(new URL('./public/' + source, import.meta.url)) : source
 ]]));
 const otpKinds = ['signup', 'phone', 'reset', 'google-email', 'profile-email-old', 'profile-email-new', 'profile-phone-old', 'profile-phone-new'];
-const unavailable = 'This verification service is unavailable. Please try again later.';
+const unavailable = 'OTP service is unavailable. Please try again later.';
 const invalidFlow = 'This request expired or was already used. Start again.';
 const readyUser = u => Boolean(u?.password && u?.phone);
 
-export function createApp({ config, dbPath, delivery = providers(config) }) {
+export function createApp({ config, dbPath, store: configuredStore, delivery = providers(config) }) {
   const origin = new URL(config.APP_ORIGIN).origin;
   const secure = origin.startsWith('https:');
   requireThat(secure || ['localhost', '127.0.0.1', '[::1]'].includes(new URL(origin).hostname), 500, 'Use HTTPS for a public origin.');
   requireThat(/^[a-f0-9]{64}$/i.test(config.OTP_SECRET || ''), 500, 'Run npm run setup to generate OTP_SECRET.');
-  const { db, run, one, limit, transact, cleanup } = openStore(dbPath);
+  const { db, run, one, limit, transact, cleanup } = configuredStore || openStore(dbPath);
   const otpHash = (id, code) => createHmac('sha256', Buffer.from(config.OTP_SECRET, 'hex')).update(id + ':' + code).digest('hex');
-  const lookup = (dest, method) => method === 'email'
+  const lookup = async (dest, method) => method === 'email'
     ? one('SELECT * FROM users WHERE email=?', dest) : one('SELECT * FROM users WHERE phone=?', dest);
   const redirectUri = origin + callback;
   const googleReady = Boolean(config.GOOGLE_CLIENT_ID && config.GOOGLE_CLIENT_SECRET);
@@ -64,76 +64,83 @@ export function createApp({ config, dbPath, delivery = providers(config) }) {
     function redirect(to) { res.writeHead(303, { Location: to }); res.end(); }
     const user = () => one('SELECT u.* FROM users u JOIN sessions s ON s.uid=u.id WHERE s.id=? AND s.expires>?', cookieId('session'), Date.now());
     const flow = () => one('SELECT * FROM flows WHERE id=? AND expires>?', cookieId('flow'), Date.now());
-    function endFlow() {
-      run('DELETE FROM flows WHERE id=?', cookieId('flow'));
+    async function endFlow() {
+      await run('DELETE FROM flows WHERE id=?', cookieId('flow'));
       cookie('flow', '', 0);
     }
-    function signIn(uid) {
-      endFlow();
-      run('DELETE FROM sessions WHERE id=?', cookieId('session'));
+    async function signIn(uid) {
+      await endFlow();
+      await run('DELETE FROM sessions WHERE id=?', cookieId('session'));
       const raw = token();
-      run('INSERT INTO sessions VALUES (?,?,?)', digest(raw), uid, Date.now() + 12 * hour);
+      await run('INSERT INTO sessions VALUES (?,?,?)', digest(raw), uid, Date.now() + 12 * hour);
       cookie('session', raw, 12 * hour / 1000);
     }
-    function newFlow(kind, uid, method, dest, payload = {}, hashCode = null, ttl = 5 * minute) {
-      endFlow();
+    async function newFlow(kind, uid, method, dest, payload = {}, hashCode = null, ttl = 5 * minute) {
+      await endFlow();
       const raw = token(), id = digest(raw);
-      run('INSERT INTO flows(id,kind,uid,method,dest,payload,hash,expires) VALUES(?,?,?,?,?,?,?,?)',
+      await run('INSERT INTO flows(id,kind,uid,method,dest,payload,hash,expires) VALUES(?,?,?,?,?,?,?,?)',
         id, kind, uid, method, dest, JSON.stringify(payload), hashCode ? otpHash(id, hashCode) : null, Date.now() + ttl);
       cookie('flow', raw, ttl / 1000);
       return id;
     }
     const ip = req.socket.remoteAddress || 'unknown';
     async function issue(kind, uid, method, dest, payload = {}) {
-      const smsSetup = kind === 'phone' && method === 'sms';
       let deliveryMessage = unavailable;
-      if (smsSetup) {
+      if (method === 'sms') {
         deliveryMessage = 'SMS delivery is unavailable. Check the number and try again later.';
         if (delivery.configured('whatsapp')) deliveryMessage += ' You can also choose WhatsApp.';
+      } else if (method === 'email') {
+        deliveryMessage = 'Email OTP delivery is unavailable. Check Gmail SMTP or Descope email OTP settings.';
+      } else if (method === 'whatsapp') {
+        deliveryMessage = 'WhatsApp delivery is unavailable. Check Message Central settings.';
       }
-      requireThat(delivery.configured(method), 503, deliveryMessage);
+      if (!delivery.configured(method)) {
+        const setupHint = method === 'email' ? ' Set GMAIL_USER and a 16-character GMAIL_APP_PASSWORD, or configure Descope email OTP.'
+          : method === 'sms' ? ' Set DESCOPE_PROJECT_ID and enable SMS OTP in Descope.'
+            : method === 'whatsapp' ? ' Set MC_API_KEY, MC_PROJECT_ID and MC_TEMPLATE_ID.' : '';
+        throw new Problem(503, deliveryMessage + setupHint);
+      }
       const localCode = method === 'whatsapp' || (method === 'email' && delivery.usesLocalCode?.(method));
       const code = localCode ? String(randomInt(100000, 1000000)) : null;
-      const id = transact(() => {
-        limit('send-minute:' + dest, 1, minute);
-        limit('send-hour:' + dest, 6, hour);
-        limit('send-ip:' + ip, 24, hour);
-        limit('send-all', 300, hour);
-        run('DELETE FROM flows WHERE dest=? AND kind IN (\'signup\',\'reset\',\'phone\',\'google-email\')', dest);
-        return newFlow(kind, uid, method, dest, payload, code);
+      const id = await transact(async () => {
+        await limit('send-minute:' + dest, 1, minute);
+        await limit('send-hour:' + dest, 6, hour);
+        await limit('send-ip:' + ip, 24, hour);
+        await limit('send-all', 300, hour);
+        await run('DELETE FROM flows WHERE dest=? AND kind IN (\'signup\',\'reset\',\'phone\',\'google-email\')', dest);
+        return await newFlow(kind, uid, method, dest, payload, code);
       });
-      if (kind === 'reset' && !uid) return;
       const send = async () => {
         try { await delivery.send(method, dest, code, kind); }
         catch (error) {
-          if (kind !== 'reset') run('DELETE FROM flows WHERE id=?', id);
-          const detail = error instanceof DescopeError ? error.message : 'Check provider settings and delivery logs.';
+          await run('DELETE FROM flows WHERE id=?', id);
+          const detail = error instanceof DescopeError
+            ? error.message
+            : String(error?.message || 'Unknown provider error').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').slice(0, 240);
           console.error('Verification delivery failed (' + method + '). ' + detail);
-          throw new Problem(503, deliveryMessage);
+          throw new Problem(503, deliveryMessage + ' Provider detail: ' + detail);
         }
       };
-      // Identical immediate response whether or not a recovery account exists.
-      if (kind === 'reset') { void send().catch(() => {}); return; }
       await send();
     }
-    function finishGoogle(profile) {
+    async function finishGoogle(profile) {
       const email = emailAddress(profile.email);
-      const existing = one('SELECT * FROM users WHERE google=?', profile.sub);
+      const existing = await one('SELECT * FROM users WHERE google=?', profile.sub);
       if (existing) return signIn(existing.id);
-      const u = lookup(email, 'email');
+      const u = await lookup(email, 'email');
       requireThat(!u?.google, 409, 'Use the sign-in method already linked to this email.');
       if (u) {
-        run('UPDATE users SET google=? WHERE id=?', profile.sub, u.id);
+        await run('UPDATE users SET google=? WHERE id=?', profile.sub, u.id);
         return signIn(u.id);
       }
-      const id = run('INSERT INTO users(first,last,email,google) VALUES(?,?,?,?)',
-        String(profile.given_name || '').slice(0, 80), String(profile.family_name || '').slice(0, 80), email, profile.sub).lastInsertRowid;
-      signIn(id);
+      const id = (await run('INSERT INTO users(first,last,email,google) VALUES(?,?,?,?) RETURNING id',
+        String(profile.given_name || '').slice(0, 80), String(profile.family_name || '').slice(0, 80), email, profile.sub)).lastInsertRowid;
+      await signIn(id);
     }
-    function state() {
-      const f = flow(), u = user();
+    async function state() {
+      const [f, u] = await Promise.all([flow(), user()]);
       if (f && otpKinds.includes(f.kind)) {
-        const cooldown = one('SELECT expires FROM limits WHERE key=?', 'send-minute:' + f.dest);
+        const cooldown = await one('SELECT expires FROM limits WHERE key=?', 'send-minute:' + f.dest);
         const resendAfter = Math.max(0, Math.ceil(((cooldown?.expires || 0) - Date.now()) / 1000));
         return { screen: 'code', method: f.method, purpose: f.kind, destination: f.dest,
           resendAfter, needsNewCode: f.tries >= 5 };
@@ -151,26 +158,27 @@ export function createApp({ config, dbPath, delivery = providers(config) }) {
           const [type, bytes] = assets.get(path.pathname);
           res.writeHead(200, { 'Content-Type': type + '; charset=utf-8' }); return res.end(bytes);
         }
-        if (path.pathname === '/api/state') return reply(state());
+        if (path.pathname === '/api/state') return reply(await state());
         if (path.pathname === '/api/account') {
-          requireThat(readyUser(user()), 403, 'Complete sign-in and mobile verification first.');
-          const { first, last, email, phone } = user();
+          const account = await user();
+          requireThat(readyUser(account), 403, 'Complete sign-in and mobile verification first.');
+          const { first, last, email, phone } = account;
           return reply({ first, last, email, phone });
         }
         if (path.pathname === callback) {
           try {
-            const f = flow();
+            const f = await flow();
             requireThat(f?.kind === 'oauth', 400, invalidFlow);
             const { state: expected, verifier } = JSON.parse(f.payload);
             requireThat(path.searchParams.get('state') === expected, 400, invalidFlow);
-            endFlow();
+            await endFlow();
             const code = path.searchParams.get('code');
             requireThat(code, 400, 'Google sign-in was cancelled.');
             const profile = await delivery.googleProfile(code, verifier, redirectUri);
             const email = emailAddress(profile.email);
-            const linked = one('SELECT id FROM users WHERE google=?', profile.sub);
-            if (linked) signIn(linked.id);
-            else if (email.endsWith('@gmail.com') || profile.hd) transact(() => finishGoogle(profile));
+            const linked = await one('SELECT id FROM users WHERE google=?', profile.sub);
+            if (linked) await signIn(linked.id);
+            else if (email.endsWith('@gmail.com') || profile.hd) await transact(() => finishGoogle(profile));
             else await issue('google-email', null, 'email', email, { sub: profile.sub, email,
               given_name: profile.given_name, family_name: profile.family_name });
             return redirect('/');
@@ -195,20 +203,20 @@ export function createApp({ config, dbPath, delivery = providers(config) }) {
       let data;
       try { data = JSON.parse(body); } catch { throw new Problem(400, 'Invalid request.'); }
       requireThat(data && typeof data === 'object' && !Array.isArray(data), 400, 'Invalid request.');
-      const u = user(), f = flow();
+      const [u, f] = await Promise.all([user(), flow()]);
       switch (path.pathname) {
         case '/api/google': {
           requireThat(googleReady, 503, 'Add the Google OAuth credentials in .env to enable Google sign-in.');
-          limit('google:' + ip, 60, hour);
+          await limit('google:' + ip, 60, hour);
           const state = token(), verifier = token();
-          newFlow('oauth', null, null, null, { state, verifier }, null, 10 * minute);
+          await newFlow('oauth', null, null, null, { state, verifier }, null, 10 * minute);
           const params = new URLSearchParams({ client_id: config.GOOGLE_CLIENT_ID, redirect_uri: redirectUri,
             response_type: 'code', scope: 'openid email profile', state, prompt: 'select_account',
             code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url') });
           return reply({ redirect: 'https://accounts.google.com/o/oauth2/v2/auth?' + params });
         }
         case '/api/signup': {
-          limit('signup:' + ip, 20, hour);
+          await limit('signup:' + ip, 20, hour);
           const email = emailAddress(data.email), first = fullName(data.first), last = fullName(data.last);
           const password = await hashPassword(passwordPair(data));
           await issue('signup', null, 'email', email, { first, last, password });
@@ -217,28 +225,28 @@ export function createApp({ config, dbPath, delivery = providers(config) }) {
         case '/api/login': {
           const method = String(data.identifier).includes('@') ? 'email' : 'sms';
           const dest = method === 'email' ? emailAddress(data.identifier) : mobileNumber(data.identifier);
-          limit('login-ip:' + ip, 60, 15 * minute);
-          limit('login-id:' + dest, 12, 15 * minute);
-          const account = lookup(dest, method);
+          await limit('login-ip:' + ip, 60, 15 * minute);
+          await limit('login-id:' + dest, 12, 15 * minute);
+          const account = await lookup(dest, method);
           const valid = await checkPassword(data.password, account?.password);
           if (method === 'email' && !account) requireThat(false, 401, 'This email does not exist. Please create an account to get started.');
           if (method === 'email' && !valid) requireThat(false, 401, 'Password does not match. Please check it and try again.');
-          requireThat(valid && lookup(dest, method)?.password === account.password, 401, 'Email, phone number or password is incorrect.');
-          signIn(account.id);
+          requireThat(valid && (await lookup(dest, method))?.password === account.password, 401, 'Email, phone number or password is incorrect.');
+          await signIn(account.id);
           break;
         }
         case '/api/set-password': {
           requireThat(u && u.google && !u.password, 403, 'Sign in with Google to finish setup.');
           const password = await hashPassword(passwordPair(data));
-          requireThat(user()?.id === u.id && run('UPDATE users SET password=? WHERE id=? AND password IS NULL', password, u.id).changes, 409, 'Sign in again to continue.');
-          signIn(u.id);
+          requireThat((await user())?.id === u.id && (await run('UPDATE users SET password=? WHERE id=? AND password IS NULL', password, u.id)).changes, 409, 'Sign in again to continue.');
+          await signIn(u.id);
           break;
         }
         case '/api/phone': {
           requireThat(u && (u.password || u.google) && !u.phone, 403, 'Sign in to verify your mobile first.');
           requireThat(['sms', 'whatsapp'].includes(data.method), 400, 'Choose SMS or WhatsApp.');
           const dest = mobileNumber(data.phone);
-          requireThat(!lookup(dest, 'sms'), 409, 'This number is already linked. Choose another number.');
+          requireThat(!(await lookup(dest, 'sms')), 409, 'This number is already linked. Choose another number.');
           await issue('phone', u.id, data.method, dest);
           break;
         }
@@ -246,7 +254,7 @@ export function createApp({ config, dbPath, delivery = providers(config) }) {
           const { method } = data;
           requireThat(['email', 'sms', 'whatsapp'].includes(method), 400, 'Choose a recovery method.');
           const dest = method === 'email' ? emailAddress(data.identifier) : mobileNumber(data.identifier);
-          const account = lookup(dest, method);
+          const account = await lookup(dest, method);
           requireThat(account, 404, method === 'email'
             ? 'No account exists with this email. Check the address or create an account.'
             : 'No account exists with this mobile number. Check the number and try again.');
@@ -256,8 +264,8 @@ export function createApp({ config, dbPath, delivery = providers(config) }) {
         case '/api/profile/name': {
           requireThat(readyUser(u), 403, 'Sign in to update your profile.');
           const first = fullName(data.first), last = fullName(data.last);
-          requireThat(user()?.id === u.id, 403, 'Sign in again to continue.');
-          run('UPDATE users SET first=?,last=? WHERE id=?', first, last, u.id);
+          requireThat((await user())?.id === u.id, 403, 'Sign in again to continue.');
+          await run('UPDATE users SET first=?,last=? WHERE id=?', first, last, u.id);
           break;
         }
         case '/api/profile/contact': {
@@ -269,7 +277,7 @@ export function createApp({ config, dbPath, delivery = providers(config) }) {
           requireThat(current, 400, 'Add and verify a mobile number before changing it.');
           const replacement = type === 'email' ? emailAddress(data.replacement) : mobileNumber(data.replacement);
           requireThat(replacement !== current, 400, 'Enter a different ' + (type === 'email' ? 'email address.' : 'mobile number.'));
-          requireThat(!lookup(replacement, method), 409, type === 'email'
+          requireThat(!(await lookup(replacement, method)), 409, type === 'email'
             ? 'This email is already linked to another account.' : 'This number is already linked to another account.');
           await issue('profile-' + type + '-old', u.id, method, current, { current, replacement });
           break;
@@ -284,11 +292,11 @@ export function createApp({ config, dbPath, delivery = providers(config) }) {
         case '/api/verify': {
           requireThat(f && otpKinds.includes(f.kind), 410, invalidFlow);
           requireThat(typeof data.code === 'string' && /^\d{6}$/.test(data.code), 400, 'Enter the six-digit code.');
-          limit('guess-ip:' + ip, 80, hour);
+          await limit('guess-ip:' + ip, 80, hour);
           if (f.kind === 'phone') requireThat(u?.id === f.uid && !u.phone, 403, 'Sign in again.');
           if (f.kind.startsWith('profile-')) requireThat(u?.id === f.uid, 403, 'Sign in again.');
-          const attempt = one('UPDATE flows SET tries=tries+1 WHERE id=? AND tries<5 RETURNING tries', f.id);
-          if (!attempt) return reply(state(), 410);
+          const attempt = await one('UPDATE flows SET tries=tries+1 WHERE id=? AND tries<5 RETURNING tries', f.id);
+          if (!attempt) return reply(await state(), 410);
           let valid = false;
           if (f.kind !== 'reset' || f.uid) {
             if (f.hash) valid = timingSafeEqual(Buffer.from(f.hash, 'hex'), Buffer.from(otpHash(f.id, data.code), 'hex'));
@@ -297,65 +305,68 @@ export function createApp({ config, dbPath, delivery = providers(config) }) {
               catch { throw new Problem(503, unavailable); }
             }
           }
-          if (!valid && attempt.tries === 5) return reply(state(), 410);
+          if (!valid && attempt.tries === 5) return reply(await state(), 410);
           requireThat(valid, 400, 'Incorrect or expired code.');
           if (f.kind === 'profile-email-old' || f.kind === 'profile-phone-old') {
             const p = JSON.parse(f.payload), type = f.kind.includes('email') ? 'email' : 'phone';
-            requireThat(user()?.id === f.uid, 403, 'Sign in again.');
-            requireThat(user()[type] === f.dest, 409, 'Your current contact changed. Start the update again.');
-            requireThat(!lookup(p.replacement, type === 'email' ? 'email' : 'sms'), 409, type === 'email'
+            const account = await user();
+            requireThat(account?.id === f.uid, 403, 'Sign in again.');
+            requireThat(account[type] === f.dest, 409, 'Your current contact changed. Start the update again.');
+            requireThat(!(await lookup(p.replacement, type === 'email' ? 'email' : 'sms')), 409, type === 'email'
               ? 'This email is already linked to another account.' : 'This number is already linked to another account.');
             await issue('profile-' + type + '-new', f.uid, type === 'email' ? 'email' : 'sms', p.replacement, p);
-            return reply(state());
+            return reply(await state());
           }
-          transact(() => {
-            requireThat(flow()?.id === f.id, 410, invalidFlow);
+          await transact(async () => {
+            requireThat((await flow())?.id === f.id, 410, invalidFlow);
             const p = JSON.parse(f.payload);
             if (f.kind === 'signup') {
-              requireThat(!lookup(f.dest, 'email'), 409, 'This email already has an account. Sign in or reset your password.');
-              const id = run('INSERT INTO users(first,last,email,password) VALUES(?,?,?,?)', p.first, p.last, f.dest, p.password).lastInsertRowid;
-              signIn(id);
+              requireThat(!(await lookup(f.dest, 'email')), 409, 'This email already has an account. Sign in or reset your password.');
+              const id = (await run('INSERT INTO users(first,last,email,password) VALUES(?,?,?,?) RETURNING id', p.first, p.last, f.dest, p.password)).lastInsertRowid;
+              await signIn(id);
             } else if (f.kind === 'phone') {
-              requireThat(user()?.id === f.uid && !user().phone, 403, 'Sign in again.');
-              requireThat(!lookup(f.dest, 'sms'), 409, 'This number is already linked.');
-              run('UPDATE users SET phone=? WHERE id=?', f.dest, f.uid);
-              signIn(f.uid);
-            } else if (f.kind === 'google-email') finishGoogle(p);
+              const account = await user();
+              requireThat(account?.id === f.uid && !account.phone, 403, 'Sign in again.');
+              requireThat(!(await lookup(f.dest, 'sms')), 409, 'This number is already linked.');
+              await run('UPDATE users SET phone=? WHERE id=?', f.dest, f.uid);
+              await signIn(f.uid);
+            } else if (f.kind === 'google-email') await finishGoogle(p);
             else if (f.kind === 'profile-email-new' || f.kind === 'profile-phone-new') {
               const type = f.kind.includes('email') ? 'email' : 'phone';
-              requireThat(user()?.id === f.uid, 403, 'Sign in again.');
-              requireThat(user()[type] === p.current, 409, 'Your current contact changed. Start the update again.');
-              requireThat(!lookup(f.dest, type === 'email' ? 'email' : 'sms'), 409, type === 'email'
+              const account = await user();
+              requireThat(account?.id === f.uid, 403, 'Sign in again.');
+              requireThat(account[type] === p.current, 409, 'Your current contact changed. Start the update again.');
+              requireThat(!(await lookup(f.dest, type === 'email' ? 'email' : 'sms')), 409, type === 'email'
                 ? 'This email is already linked to another account.' : 'This number is already linked to another account.');
-              run(type === 'email' ? 'UPDATE users SET email=? WHERE id=?' : 'UPDATE users SET phone=? WHERE id=?', f.dest, f.uid);
-              endFlow();
+              await run(type === 'email' ? 'UPDATE users SET email=? WHERE id=?' : 'UPDATE users SET phone=? WHERE id=?', f.dest, f.uid);
+              await endFlow();
             }
-            else newFlow('new-password', f.uid, null, null, {}, null, 10 * minute);
+            else await newFlow('new-password', f.uid, null, null, {}, null, 10 * minute);
           });
           break;
         }
         case '/api/reset-password': {
           requireThat(f?.kind === 'new-password' && f.uid, 403, 'Verify your recovery code first.');
           const password = await hashPassword(passwordPair(data));
-          transact(() => {
-            requireThat(flow()?.id === f.id, 410, invalidFlow);
-            run('UPDATE users SET password=? WHERE id=?', password, f.uid);
-            run('DELETE FROM sessions WHERE uid=?', f.uid);
-            run('DELETE FROM flows WHERE uid=?', f.uid);
-            endFlow();
-            run('DELETE FROM sessions WHERE id=?', cookieId('session'));
+          await transact(async () => {
+            requireThat((await flow())?.id === f.id, 410, invalidFlow);
+            await run('UPDATE users SET password=? WHERE id=?', password, f.uid);
+            await run('DELETE FROM sessions WHERE uid=?', f.uid);
+            await run('DELETE FROM flows WHERE uid=?', f.uid);
+            await endFlow();
+            await run('DELETE FROM sessions WHERE id=?', cookieId('session'));
             cookie('session', '', 0);
           });
           return reply({ screen: 'login', message: 'Password updated. Sign in with your new password.' });
         }
-        case '/api/cancel': endFlow(); break;
+        case '/api/cancel': await endFlow(); break;
         case '/api/logout':
-          endFlow();
-          run('DELETE FROM sessions WHERE id=?', cookieId('session'));
+          await endFlow();
+          await run('DELETE FROM sessions WHERE id=?', cookieId('session'));
           cookie('session', '', 0); break;
         default: throw new Problem(404, 'Page not found.');
       }
-      reply(state());
+      reply(await state());
     } catch (e) {
       if (e instanceof Problem && e.retryAfter) {
         res.setHeader('Retry-After', String(e.retryAfter));
@@ -364,7 +375,7 @@ export function createApp({ config, dbPath, delivery = providers(config) }) {
       reply({ error: e instanceof Problem ? e.message : 'The request could not be completed.' }, e instanceof Problem ? e.status : 500);
     }
   });
-  const timer = setInterval(cleanup, minute).unref();
-  server.on('close', () => { clearInterval(timer); db.close(); });
+  const timer = setInterval(() => { Promise.resolve(cleanup()).catch(error => console.error('Database cleanup failed:', error.message)); }, minute).unref();
+  server.on('close', () => { clearInterval(timer); void db.close(); });
   return server;
 }
