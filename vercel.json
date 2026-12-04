@@ -1,7 +1,13 @@
 {
   "functions": {
-    "server.ts": {
+    "api/index.mjs": {
       "includeFiles": "public/**"
     }
-  }
+  },
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/api"
+    }
+  ]
 }

@@ -10,22 +10,20 @@ const minute = 60_000;
 const hour = 60 * minute;
 const callback = '/api/auth/callback/google';
 const assets = new Map([
-  ['/', ['text/html', 'index.html']],
-  ['/app.js', ['text/javascript', 'app.js']],
-  ['/password-policy.js', ['text/javascript', 'password-policy.js']],
+  ['/', ['text/html', readFileSync(new URL('./public/index.html', import.meta.url))]],
+  ['/app.js', ['text/javascript', readFileSync(new URL('./public/app.js', import.meta.url))]],
+  ['/password-policy.js', ['text/javascript', readFileSync(new URL('./public/password-policy.js', import.meta.url))]],
   ['/password-icons.js', ['text/javascript', Buffer.from(
     'export const eye = ' + JSON.stringify(faEye.icon) + ';\n'
     + 'export const eyeSlash = ' + JSON.stringify(faEyeSlash.icon) + ';\n'
   )]],
-  ['/signup-key.png', ['image/png', 'signup-key.png']],
-  ['/login-workspace.png', ['image/png', 'login-workspace.png']],
-  ['/left-panel-image.png', ['image/png', 'left-panel-image.png']],
-  ['/favicon.png', ['image/png', 'favicon.png']],
-  ['/apple-touch-icon.png', ['image/png', 'apple-touch-icon.png']],
-  ['/style.css', ['text/css', 'style.css']]
-].map(([url, [type, source]]) => [url, [type,
-  typeof source === 'string' ? readFileSync(new URL('./public/' + source, import.meta.url)) : source
-]]));
+  ['/signup-key.png', ['image/png', readFileSync(new URL('./public/signup-key.png', import.meta.url))]],
+  ['/login-workspace.png', ['image/png', readFileSync(new URL('./public/login-workspace.png', import.meta.url))]],
+  ['/left-panel-image.png', ['image/png', readFileSync(new URL('./public/left-panel-image.png', import.meta.url))]],
+  ['/favicon.png', ['image/png', readFileSync(new URL('./public/favicon.png', import.meta.url))]],
+  ['/apple-touch-icon.png', ['image/png', readFileSync(new URL('./public/apple-touch-icon.png', import.meta.url))]],
+  ['/style.css', ['text/css', readFileSync(new URL('./public/style.css', import.meta.url))]]
+]);
 const otpKinds = ['signup', 'phone', 'reset', 'google-email', 'profile-email-old', 'profile-email-new', 'profile-phone-old', 'profile-phone-new'];
 const unavailable = 'OTP service is unavailable. Please try again later.';
 const invalidFlow = 'This request expired or was already used. Start again.';
@@ -84,7 +82,17 @@ export function createApp({ config, dbPath, store: configuredStore, delivery = p
       return id;
     }
     const ip = req.socket.remoteAddress || 'unknown';
-    async function issue(kind, uid, method, dest, payload = {}) {
+    async function createChallenge(kind, uid, method, dest, payload = {}, hashCode = null) {
+      return transact(async () => {
+        await limit('send-minute:' + dest, 1, minute);
+        await limit('send-hour:' + dest, 6, hour);
+        await limit('send-ip:' + ip, 24, hour);
+        await limit('send-all', 300, hour);
+        await run('DELETE FROM flows WHERE dest=? AND kind IN (\'signup\',\'reset\',\'phone\',\'google-email\')', dest);
+        return newFlow(kind, uid, method, dest, payload, hashCode);
+      });
+    }
+    async function issue(kind, uid, method, dest, payload = {}, concealDeliveryFailure = false) {
       let deliveryMessage = unavailable;
       if (method === 'sms') {
         deliveryMessage = 'SMS delivery is unavailable. Check the number and try again later.';
@@ -95,6 +103,10 @@ export function createApp({ config, dbPath, store: configuredStore, delivery = p
         deliveryMessage = 'WhatsApp delivery is unavailable. Check Message Central settings.';
       }
       if (!delivery.configured(method)) {
+        if (concealDeliveryFailure) {
+          await createChallenge(kind, uid, method, dest, payload);
+          return;
+        }
         const setupHint = method === 'email' ? ' Set GMAIL_USER and a 16-character GMAIL_APP_PASSWORD, or configure Descope email OTP.'
           : method === 'sms' ? ' Set DESCOPE_PROJECT_ID and enable SMS OTP in Descope.'
             : method === 'whatsapp' ? ' Set MC_API_KEY, MC_PROJECT_ID and MC_TEMPLATE_ID.' : '';
@@ -102,23 +114,17 @@ export function createApp({ config, dbPath, store: configuredStore, delivery = p
       }
       const localCode = method === 'whatsapp' || (method === 'email' && delivery.usesLocalCode?.(method));
       const code = localCode ? String(randomInt(100000, 1000000)) : null;
-      const id = await transact(async () => {
-        await limit('send-minute:' + dest, 1, minute);
-        await limit('send-hour:' + dest, 6, hour);
-        await limit('send-ip:' + ip, 24, hour);
-        await limit('send-all', 300, hour);
-        await run('DELETE FROM flows WHERE dest=? AND kind IN (\'signup\',\'reset\',\'phone\',\'google-email\')', dest);
-        return await newFlow(kind, uid, method, dest, payload, code);
-      });
+      const id = await createChallenge(kind, uid, method, dest, payload, code);
       const send = async () => {
         try { await delivery.send(method, dest, code, kind); }
         catch (error) {
-          await run('DELETE FROM flows WHERE id=?', id);
           const detail = error instanceof DescopeError
             ? error.message
             : String(error?.message || 'Unknown provider error').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').slice(0, 240);
           console.error('Verification delivery failed (' + method + '). ' + detail);
-          throw new Problem(503, deliveryMessage + ' Provider detail: ' + detail);
+          if (concealDeliveryFailure) return;
+          await run('DELETE FROM flows WHERE id=?', id);
+          throw new Problem(503, deliveryMessage);
         }
       };
       await send();
@@ -255,10 +261,8 @@ export function createApp({ config, dbPath, store: configuredStore, delivery = p
           requireThat(['email', 'sms', 'whatsapp'].includes(method), 400, 'Choose a recovery method.');
           const dest = method === 'email' ? emailAddress(data.identifier) : mobileNumber(data.identifier);
           const account = await lookup(dest, method);
-          requireThat(account, 404, method === 'email'
-            ? 'No account exists with this email. Check the address or create an account.'
-            : 'No account exists with this mobile number. Check the number and try again.');
-          await issue('reset', account.id, method, dest);
+          if (account) await issue('reset', account.id, method, dest, {}, true);
+          else await createChallenge('reset', null, method, dest);
           break;
         }
         case '/api/profile/name': {
@@ -286,7 +290,11 @@ export function createApp({ config, dbPath, store: configuredStore, delivery = p
           requireThat(f && otpKinds.includes(f.kind), 410, invalidFlow);
           if (f.kind === 'phone') requireThat(u?.id === f.uid && !u.phone, 403, 'Sign in again.');
           if (f.kind.startsWith('profile-')) requireThat(u?.id === f.uid, 403, 'Sign in again.');
-          await issue(f.kind, f.uid, f.method, f.dest, JSON.parse(f.payload));
+          if (f.kind === 'reset' && !f.uid) {
+            await createChallenge(f.kind, null, f.method, f.dest, JSON.parse(f.payload));
+          } else {
+            await issue(f.kind, f.uid, f.method, f.dest, JSON.parse(f.payload), f.kind === 'reset');
+          }
           break;
         }
         case '/api/verify': {

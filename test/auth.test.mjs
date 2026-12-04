@@ -58,8 +58,8 @@ test('signup enforces password length, character requirements and confirmation',
     first: 'Ari', last: 'Ray', email: 'length' + password.length + '@example.org', password, confirm
   });
   const invalidPasswords = [
-    ['Abcde1!', /8.*12/],
-    ['Abcdefghijk1!', /8.*12/],
+    ['Abcde1!', /8.*25/],
+    ['Abcdefghijklmnopqrstuvwxy1!', /8.*25/],
     ['abcdef1!', /uppercase/i],
     ['ABCDEF1!', /lowercase/i],
     ['Abcdefg!', /number|digit/i],
@@ -139,6 +139,10 @@ test('unknown account recovery, bounded guesses, resend cooldown and origin enfo
   assert.equal(exhausted.needsNewCode,true);
   assert.equal((await b.api('state')).needsNewCode,true);
   assert.equal((await b.api('verify',{code:'123456'})).status,410);
+  const now=Date.now()+61000;
+  t.mock.method(Date,'now',() => now);
+  assert.equal((await b.api('resend',{})).screen,'code');
+  assert.equal(calls.length,0);
 });
 test('OAuth state is browser-bound and consumed once',async t=>{
   const {b,browser}=await fixture(t);

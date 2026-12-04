@@ -8,8 +8,8 @@
   },
   "scripts": {
     "setup": "node setup.mjs",
-    "dev": "node --watch --env-file=.env start.mjs",
-    "start": "node --env-file=.env start.mjs",
+    "dev": "node --watch --env-file-if-exists=.env start.mjs",
+    "start": "node --env-file-if-exists=.env start.mjs",
     "test": "node --test"
   },
   "dependencies": {
